@@ -1,0 +1,317 @@
+---
+title: "DSPM2 Praktikum 1 - Luftqualitätsmessungen Zürich"
+author: "Sandro Kostenzer"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+  pdf_document:
+    toc: true
+editor_options: 
+  markdown: 
+    wrap: 72
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+# Pakete laden
+
+```{r pakete}
+library(tidyverse)
+library(ggplot2)
+library(lubridate)
+```
+
+------------------------------------------------------------------------
+
+# Datenimport
+
+In der CSV-Datei wurde bei einer Zeile der Zeilenumbruch vergessen.
+Dieser wurde vorgängig manuell bereinigt.
+
+## Struktur der CSV-Datei
+
+Die Datei `ugz_luftqualitaetsmessung_seit-2012.csv` hat eine mehrzeilige
+Header-Struktur:
+
+-   **Zeile 1**: Standortname (langer Name, z.B. "Zürich
+    Stampfenbachstrasse")
+-   **Zeile 2**: Stationsname (kurz, z.B. "Zch_Stampfenbachstrasse")
+-   **Zeile 3**: Messgrössenbezeichnung (z.B. "Schwefeldioxid")
+-   **Zeile 4**: Parameterkürzel (z.B. "SO2", "O3_nb_h1\>120")
+-   **Zeile 5**: Zeitauflösung ("d1" für Tageswerte)
+-   **Zeile 6**: Einheit (z.B. "µg/m3")
+-   **Ab Zeile 7**: Messdaten
+
+Da `read_csv()` nur eine einzige Header-Zeile unterstützt, die
+ersten 6 Zeilen werden separat eingelesen, um daraus die Spaltennamen zu konstruieren.
+Die Daten werden anschliessend ab Zeile 7 eingelesen.
+
+```{r datenimport}
+csv_pfad <- "ugz_luftqualitaetsmessung_seit-2012.csv"
+
+# Die 6 Header-Zeilen separat einlesen
+header_zeilen <- read_lines(csv_pfad, n_max = 6)
+
+# Jede Header-Zeile in einzelne Felder aufteilen
+parse_zeile <- function(zeile) {
+  str_split(zeile, ",")[[1]] |>
+    str_remove_all('"')
+}
+
+h1 <- parse_zeile(header_zeilen[1])  # Langer Standortname
+h2 <- parse_zeile(header_zeilen[2])  # Stationskürzel
+h3 <- parse_zeile(header_zeilen[3])  # Messgrössenbezeichnung
+h4 <- parse_zeile(header_zeilen[4])  # Parameterkürzel (z.B. SO2, NO2, ...)
+h5 <- parse_zeile(header_zeilen[5])  # Zeitauflösung
+h6 <- parse_zeile(header_zeilen[6])  # Einheit
+
+# Spaltenname für Datum ist die erste Spalte
+# Für alle anderen Spalten: Stationskürzel + "__" + Parameterkürzel
+# Das ergibt eindeutige Spaltennamen wie "Zch_Stampfenbachstrasse__SO2"
+col_namen <- c("datum", paste(h2[-1], h4[-1], sep = "__"))
+
+# Rohdaten ab Zeile 7 einlesen
+roh <- read_csv(
+  csv_pfad,
+  col_names = col_namen,
+  skip       = 6,
+  na         = c("", "NA", "NaN"),
+  show_col_types = FALSE
+)
+
+glimpse(roh)
+```
+
+------------------------------------------------------------------------
+
+# Aufbereitung und Bereinigung
+
+## Schritt 1: Mapping der Stations- und Variablennamen
+
+Mapping, das die langen Stationsnamen auf kurze,
+einfache Standortbezeichnungen abbildet (z.B. "Zch_Stampfenbachstrasse"
+-\> "stampfenbach"). Das Mapping wird **dynamisch** aus den
+Header-Zeilen erstellt, d.h. es funktioniert auch bei anderen
+Stationsnamen ohne Änderungen am Code.
+
+```{r station-mapping}
+# Eindeutige Stationskürzel aus Header-Zeile 2 (ohne erste leere Zelle)
+stationen_kurz <- unique(h2[-1])
+
+# Standortname ableiten: letztes Wort des langen Namens, dann bereinigen
+# Bsp: "Zürich Stampfenbachstrasse" -> "stampfenbach"
+station_langname <- tibble(kurz = stationen_kurz) |>
+  left_join(
+    tibble(kurz = h2[-1], lang = h1[-1]) |> distinct(),
+    by = "kurz"
+  ) |>
+  mutate(
+    # Letztes Wort des langen Namens
+    letztes_wort = str_extract(lang, "\\S+$"),
+    # Kleinschreiben, "strasse" entfernen, Umlaute ersetzen
+    standort = letztes_wort |>
+      str_to_lower() |>
+      str_remove("strasse$") |>
+      str_replace_all(c(
+        "\u00fc" = "ue",   # ü
+        "\u00f6" = "oe",   # ö
+        "\u00e4" = "ae",   # ä
+        "\u00df" = "ss"    # ß
+      ))
+  )
+
+station_langname
+```
+
+```{r variablen-mapping}
+# Mapping der Parameterkürzel
+var_mapping <- c(
+  "SO2"         = "so2",
+  "CO"          = "co",
+  "O3_max_h1"   = "o3_max_h1",
+  "O3_nb_h1>120" = "o3_nb_h1gt120",
+  "NO2"         = "no2",
+  "NO"          = "no",
+  "PM10"        = "pm10",
+  "T"           = "t",
+  "Hr"          = "hr",
+  "p"           = "p",
+  "WVs"         = "wvs",
+  "StrGlo"      = "strglo",
+  "RainDur"     = "raindur"
+)
+```
+
+## Schritt 2: Pivot ins Long-Format, dann Wide pro Standort
+
+Der Datensatz wird in ein tidy Format transformiert mit den Spalten:
+`datum`, `standort`, und je eine Spalte pro Schadstoff/Messgrösse.
+
+```{r aufbereitung}
+# Hilfsfunktion: extrahiert Stationskürzel und Parameterkürzel aus dem Spaltennamen
+# Bsp: "Zch_Stampfenbachstrasse__SO2" -> station="Zch_Stampfenbachstrasse", param="SO2"
+
+luftdaten <- roh |>
+  # Datum in Date-Typ umwandeln
+  mutate(across(-datum, ~ suppressWarnings(as.numeric(.)))) |> #NaN's unterdrücken
+  # Alle Mess-Spalten ins Long-Format drehen
+  pivot_longer(
+    cols      = -datum,
+    names_to  = "col_key",
+    values_to = "wert"
+  ) |>
+  # Stations- und Parameterteil aus dem Spaltennamen extrahieren
+  mutate(
+    station_kurz = str_extract(col_key, "^[^_]+_[^_]+"),
+    # Alles nach "__" ist das Parameterkürzel
+    param_kurz   = str_extract(col_key, "(?<=__).+$")
+  ) |>
+  # Standortname (kurz) über das Mapping zuordnen
+  left_join(station_langname |> select(kurz, standort),
+            by = c("station_kurz" = "kurz")) |>
+  # Variablenname aus dem Mapping zuordnen
+  mutate(
+    var_name = var_mapping[param_kurz]
+  ) |>
+  # Nur bekannte Variablen behalten
+  filter(!is.na(var_name)) |>
+  # Pivot ins Wide-Format: eine Spalte pro Messgrösse
+  select(datum, standort, var_name, wert) |>
+  pivot_wider(
+    names_from  = var_name,
+    values_from = wert
+  ) |>
+  # Reihenfolge der Spalten
+  select(datum, standort, any_of(c(
+    "so2", "co", "o3_max_h1", "o3_nb_h1gt120",
+    "no2", "no", "pm10",
+    "t", "hr", "p", "wvs", "strglo", "raindur"
+  ))) |>
+  # Nach Datum sortieren
+  arrange(datum)
+
+# Standort als Factor
+luftdaten <- luftdaten |>
+  mutate(standort = factor(standort))
+
+glimpse(luftdaten)
+```
+
+### Erste und letzte 3 Zeilen des aufbereiteten Datensatzes
+
+```{r check-struktur}
+bind_rows(head(luftdaten, 3), tail(luftdaten, 3))
+```
+
+------------------------------------------------------------------------
+
+# Erweiterung des Datensatzes
+
+Datensatz um `jahr`, `monat` und `wochentag` ergänzen. Die Monatsnamen
+und Wochentage werden **locale-unabhängig** mit festen deutschen
+Bezeichnungen erzeugt, damit das Rmd-File auf Systemen mit beliebiger
+Locale korrekt funktioniert.
+
+```{r datumserweiterung}
+# Feste deutsche Bezeichnungen (locale-unabhängig)
+monate_de    <- c("Jan", "Feb", "M\u00e4r", "Apr", "Mai", "Jun",
+                  "Jul", "Aug", "Sep", "Okt", "Nov", "Dez")
+wochentage_de <- c("Mo", "Di", "Mi", "Do", "Fr", "Sa", "So")
+
+luftdaten <- luftdaten |>
+  mutate(
+    jahr = year(datum),
+    # Monat: numerisch -> deutschen Monatsnamen -> geordneter Factor
+    monat = factor(
+      monate_de[month(datum)],
+      levels = monate_de,
+      ordered = TRUE
+    ),
+    # Wochentag: wday(..., week_start=1) gibt 1=Mo ... 7=So
+    wochentag = factor(
+      wochentage_de[wday(datum, week_start = 1)],
+      levels = wochentage_de,
+      ordered = TRUE
+    )
+  )
+
+glimpse(luftdaten)
+```
+
+------------------------------------------------------------------------
+
+# Visualisierungen
+
+## a) Boxplot: PM10-Verteilung (1. Januar / 1. August / restliche Tage)
+
+```{r boxplot-pm10, fig.cap="Abb. 1: Verteilung der Feinstaubkonzentration (PM10) am 1. Januar, am 1. August und an allen übrigen Tagen des Jahres, über alle Standorte.", fig.width=7, fig.height=5}
+
+# Kategorisierung der Tage
+pm10_data <- luftdaten |>
+  filter(!is.na(pm10)) |>
+  mutate(
+    tag_kategorie = case_when(
+      month(datum) == 1  & mday(datum) == 1 ~ "1. Januar",
+      month(datum) == 8  & mday(datum) == 1 ~ "1. August",
+      TRUE                                  ~ "\u00dcbrige Tage"
+    ),
+    # Geordneter Factor für Reihenfolge auf der x-Achse
+    tag_kategorie = factor(tag_kategorie,
+                           levels = c("1. Januar", "1. August", "\u00dcbrige Tage"))
+  )
+
+ggplot(pm10_data, aes(x = tag_kategorie, y = pm10)) +
+  geom_boxplot(fill = "#7BAFD4", outlier.size = 0.8, outlier.alpha = 0.5) +
+  labs(
+    x = "Tageskategorie",
+    y = expression("PM10-Konzentration (" * mu * "g/m"^3 * ")")
+  ) +
+  theme_minimal(base_size = 13)
+```
+
+## b) Boxplot: NOx-Verteilung pro Wochentag an der Rosengartenstrasse
+
+```{r boxplot-nox-rosengarten, fig.cap="Abb. 2: Verteilung der NOx-Konzentration (NO + NO2, in µg/m³) pro Wochentag an der Rosengartenstrasse (2012–2020).", fig.width=8, fig.height=5}
+
+nox_rosengarten <- luftdaten |>
+  filter(standort == "rosengarten") |>
+  mutate(nox = no + no2) |>
+  filter(!is.na(nox))
+
+ggplot(nox_rosengarten, aes(x = wochentag, y = nox)) +
+  geom_boxplot(fill = "#7BAFD4", outlier.size = 0.6, outlier.alpha = 0.4) +
+  labs(
+    x = "Wochentag",
+    y = expression("NOx-Konzentration (" * mu * "g/m"^3 * ")")
+  ) +
+  theme_minimal(base_size = 13)
+```
+
+------------------------------------------------------------------------
+
+# Grafiken als PNG speichern
+
+```{r grafiken-speichern, include=TRUE}
+# Grafik a) speichern
+p_pm10 <- ggplot(pm10_data, aes(x = tag_kategorie, y = pm10)) +
+  geom_boxplot(fill = "#7BAFD4", outlier.size = 0.8, outlier.alpha = 0.5) +
+  labs(
+    x = "Tageskategorie",
+    y = expression("PM10-Konzentration (" * mu * "g/m"^3 * ")")
+  ) +
+  theme_minimal(base_size = 13)
+ggsave("feinstaub_pm10_boxplot.png", plot = p_pm10, width = 7, height = 5, dpi = 150)
+
+p_nox <- ggplot(nox_rosengarten, aes(x = wochentag, y = nox)) +
+  geom_boxplot(fill = "#7BAFD4", outlier.size = 0.6, outlier.alpha = 0.4) +
+  labs(
+    x = "Wochentag",
+    y = expression("NOx-Konzentration (" * mu * "g/m"^3 * ")")
+  ) +
+  theme_minimal(base_size = 13)
+ggsave("stickoxidkonzentration_nox_rosengarten.png", plot = p_nox, width = 8, height = 5, dpi = 150)
+```
